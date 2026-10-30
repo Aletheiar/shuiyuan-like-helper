@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         水源顺序点赞助手
 // @namespace    shuiyuan-sequential-like
-// @version      1.1.0
+// @version      1.1.1
 // @description  按话题楼层或指定用户最新发言顺序点赞，跳过已赞，限流等待，额度用完停止。
 // @match        https://shuiyuan.sjtu.edu.cn/*
 // @run-at       document-idle
@@ -169,8 +169,8 @@
   }
 
   class LikeTask {
-    constructor({ api, getTopicId = () => null, getPageKey = getTopicId, sleep: wait = sleep, onChange = () => {} }) {
-      this.api = api; this.getTopicId = getTopicId; this.getPageKey = getPageKey; this.wait = wait; this.onChange = onChange;
+    constructor({ api, getTopicId = () => null, sleep: wait = sleep, onChange = () => {} }) {
+      this.api = api; this.getTopicId = getTopicId; this.wait = wait; this.onChange = onChange;
       this.plan = null; this.busy = false; this.controller = null;
       this.state = { status: 'idle', message: '指定楼层，先预览，再开始。', succeeded: 0, skipped: 0,
         cursor: 0, total: 0, remaining: null, max: null, floor: null,
@@ -185,8 +185,8 @@
     status(status, message) { Object.assign(this.state, { status, message }); this.emit(); }
     guard() {
       if (this.controller.signal.aborted) throw abortError();
-      if (this.mode === 'user' ? this.getPageKey() !== this.pageKey : this.getTopicId() !== this.topicId) {
-        throw new ApiError('当前页面或话题已变化，旧任务已停止。请重新预览。');
+      if (this.mode !== 'user' && this.getTopicId() !== this.topicId) {
+        throw new ApiError('当前话题已变化，旧任务已停止。请重新预览。');
       }
     }
     stop(message = '已停止；点击继续可从未完成处接着处理。') {
@@ -245,7 +245,6 @@
     async preview(config) {
       if (this.busy) return;
       this.mode = config.mode === 'user' ? 'user' : 'topic';
-      this.pageKey = this.getPageKey();
       this.topicId = this.mode === 'topic' ? this.getTopicId() : null;
       this.config = config; this.plan = null; this.history = null; this.targetUser = null; this.title = null;
       Object.assign(this.state, { succeeded: 0, skipped: 0, cursor: 0, total: 0,
@@ -442,7 +441,7 @@
         progress{display:block;width:100%;height:7px;margin:12px 0 7px;accent-color:#315ce7}.stats{display:flex;justify-content:space-between;gap:8px;font-size:12px}
         details{margin-top:12px}summary{cursor:pointer;color:#526784}pre{font:11px/1.7 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:150px;overflow:auto;margin:8px 0}
         .foot{display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px}.foot button{font-size:11px;padding:5px 8px}
-        .launcher{border-radius:24px;background:#315ce7;color:white;border:0;padding:11px 17px;box-shadow:0 4px 18px #15213b30}
+        .launcher{border-radius:24px;background:#315ce7;color:white;border:0;padding:11px 17px;box-shadow:0 4px 18px #15213b30;touch-action:none;user-select:none;cursor:move}
         [hidden]{display:none!important}@media(prefers-color-scheme:dark){.panel{background:#1e2634;color:#e4ebf5;border-color:#445168}header{background:#28364f}input,select,button{background:#293345;color:#e4ebf5;border-color:#52617b}.muted,small{color:#a3b1c9}.status{background:#29384c}.status.error{background:#482b2b;color:#ffb4a9}.status.quota,.status.done{background:#253c2c;color:#b5e2bc}summary{color:#b1c5e3}}
         @media(max-width:480px){.panel{width:calc(100vw - 24px)}input,select{font-size:16px}.body{max-height:70dvh}}
       </style>
@@ -473,20 +472,23 @@
     const el = id => root.getElementById(id);
     const inputs = ['mode', 'from', 'to', 'users', 'target', 'interval'].map(el);
     const topicId = () => parseTopicId(location.pathname);
-    const pageKey = () => location.pathname + location.search;
-    let observedTopic = topicId(); let observedPage = pageKey(); let lockPending = false; let routeChanged = false;
+    let observedTopic = topicId(); let lockPending = false; let routeChanged = false;
     const storage = {
       get(key) { try { return JSON.parse(localStorage.getItem(`syl:v1:${key}`) || 'null'); } catch { return null; } },
       set(key, value) { try { localStorage.setItem(`syl:v1:${key}`, JSON.stringify(value)); } catch { /* Settings are optional. */ } },
     };
-    const task = new LikeTask({ api: new Api(), getTopicId: topicId, getPageKey: pageKey, onChange: render });
+    const task = new LikeTask({ api: new Api(), getTopicId: topicId, onChange: render });
     function rawConfig() { return { mode: el('mode').value, username: el('target').value,
       from: el('from').value, to: el('to').value, usernames: el('users').value, interval: el('interval').value }; }
-    function loadSettings() {
+    function loadTopicSettings() {
       const saved = storage.get(`topic:${observedTopic}`) || {};
-      const general = storage.get('general') || {};
       el('from').value = saved.from ?? '1'; el('to').value = saved.to ?? '';
-      el('users').value = saved.usernames ?? ''; el('interval').value = general.interval ?? '1.8';
+      el('users').value = saved.usernames ?? '';
+    }
+    function loadSettings() {
+      loadTopicSettings();
+      const general = storage.get('general') || {};
+      el('interval').value = general.interval ?? '1.8';
       el('mode').value = general.mode === 'user' ? 'user' : 'topic'; el('target').value = general.username ?? '';
     }
     function saveSettings() {
@@ -501,11 +503,11 @@
       const s = task.state; const busy = task.busy || lockPending;
       const userMode = el('mode').value === 'user';
       el('topic-fields').hidden = userMode; el('user-fields').hidden = !userMode;
-      el('hint').textContent = userMode ? '从该用户最新的发帖和回复开始，跨话题向前处理；已赞自动跳过，后续历史按需读取。' : '按网站实际楼层编号处理，主楼为 1。无需滚动加载；预览以当时已有楼层为准。';
+      el('hint').textContent = userMode ? '从最新发帖和回复向前点赞，已赞自动跳过。站内切页可继续；刷新或关闭标签页会停止。' : '按网站实际楼层编号处理，主楼为 1。无需滚动加载；预览以当时已有楼层为准。';
       el('topic').textContent = userMode ? (task.mode === 'user' && task.title ? task.title : '指定用户 · 最新到最旧') :
         observedTopic ? (task.mode !== 'user' && task.topicId === observedTopic && task.title ? task.title : `当前话题 #${observedTopic}`) : '请先打开一个水源话题';
       el('preview').disabled = busy || (!userMode && !observedTopic);
-      const contextInvalid = userMode ? task.mode !== 'user' || task.pageKey !== pageKey() || s.status === 'done' || s.total === 0 :
+      const contextInvalid = userMode ? task.mode !== 'user' || s.status === 'done' || s.total === 0 :
         task.mode === 'user' || s.cursor >= s.total || task.topicId !== observedTopic;
       el('start').disabled = busy || !task.plan || contextInvalid;
       el('start').textContent = ['paused', 'error', 'quota'].includes(s.status) ? '继续点赞' : '开始点赞';
@@ -555,7 +557,7 @@
     el('stop').addEventListener('click', () => task.stop());
     el('fold').addEventListener('click', () => fold(true)); el('launcher').addEventListener('click', () => fold(false));
     el('export').addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify({ version: '1.1.0', mode: task.mode, targetUser: task.targetUser,
+      const blob = new Blob([JSON.stringify({ version: '1.1.1', mode: task.mode, targetUser: task.targetUser,
         topicId: task.topicId, title: task.title,
         config: task.config, state: task.state, time: new Date().toISOString() }, null, 2)], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob); const link = document.createElement('a');
@@ -568,36 +570,68 @@
       const y = Math.max(8, Math.min(rect.top, Math.max(8, innerHeight - rect.height - 8)));
       host.style.left = `${x}px`; host.style.top = `${y}px`; host.style.right = 'auto'; host.style.bottom = 'auto';
     }
-    let drag = null;
-    el('drag').addEventListener('pointerdown', event => {
-      if (event.target.closest('button')) return;
-      const rect = host.getBoundingClientRect(); drag = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-      el('drag').setPointerCapture(event.pointerId);
-    });
-    el('drag').addEventListener('pointermove', event => {
-      if (!drag) return;
-      host.style.left = `${event.clientX - drag.x}px`; host.style.top = `${event.clientY - drag.y}px`;
-      host.style.right = 'auto'; host.style.bottom = 'auto'; clampPosition();
-    });
-    const endDrag = () => { drag = null; };
-    el('drag').addEventListener('pointerup', endDrag); el('drag').addEventListener('pointercancel', endDrag);
+    function bindPointerHandle(handle, { canDrag = true, activateTouch = false } = {}) {
+      let drag = null; let suppressClick = false;
+      handle.addEventListener('pointerdown', event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        suppressClick = false;
+        if (handle.id === 'drag' && event.target.closest('button')) return;
+        const rect = host.getBoundingClientRect();
+        drag = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+          x: event.clientX - rect.left, y: event.clientY - rect.top, moved: false };
+        handle.setPointerCapture(event.pointerId);
+      });
+      handle.addEventListener('pointermove', event => {
+        if (!drag || event.pointerId !== drag.pointerId) return;
+        if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) > 6) drag.moved = true;
+        if (!drag.moved) return;
+        event.preventDefault();
+        if (!canDrag) return;
+        host.style.left = `${event.clientX - drag.x}px`; host.style.top = `${event.clientY - drag.y}px`;
+        host.style.right = 'auto'; host.style.bottom = 'auto'; clampPosition();
+      });
+      handle.addEventListener('pointerup', event => {
+        if (!drag || event.pointerId !== drag.pointerId) return;
+        suppressClick = drag.moved; drag = null;
+        if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+        // Touch browsers may omit a compatibility click after a drag. Activate
+        // a later stationary tap here, and suppress any duplicate native click.
+        if (activateTouch && event.pointerType === 'touch' && !suppressClick) {
+          suppressClick = true; event.preventDefault(); handle.click();
+        }
+      });
+      const cancelDrag = () => { drag = null; };
+      handle.addEventListener('pointercancel', cancelDrag); handle.addEventListener('lostpointercapture', cancelDrag);
+      // A real drag may still synthesize a click. Consume it before the launcher
+      // click handler, while keeping ordinary taps and keyboard activation intact.
+      handle.addEventListener('click', event => {
+        if (suppressClick && event.detail > 0) {
+          suppressClick = false; event.preventDefault(); event.stopImmediatePropagation();
+        }
+      }, true);
+    }
+    bindPointerHandle(el('drag'));
+    bindPointerHandle(el('launcher'), { activateTouch: true });
+    bindPointerHandle(el('fold'), { canDrag: false, activateTouch: true });
     addEventListener('resize', clampPosition);
     addEventListener('pagehide', () => task.stop('页面已离开，任务停止。'));
     // Discourse changes routes without reloading the userscript.
-    // The guard before every request is authoritative; this poll only updates the panel promptly.
+    // Topic tasks follow their original topic. User tasks follow the chosen account
+    // and keep their preview, pending item and progress across same-document routes.
     setInterval(() => {
       const current = topicId();
-      const currentPage = pageKey();
-      if (current !== observedTopic || (el('mode').value === 'user' && currentPage !== observedPage)) {
-        observedTopic = current; routeChanged = true;
-        task.stop('页面或话题已切换，旧任务停止。请重新预览。');
+      const userMode = el('mode').value === 'user';
+      if (userMode) routeChanged = false;
+      if (current !== observedTopic) {
+        observedTopic = current;
+        if (userMode) { loadTopicSettings(); render(); }
+        else { routeChanged = true; task.stop('话题已切换，旧任务停止。请重新预览。'); }
       }
-      observedPage = currentPage;
       if (routeChanged && !task.busy) {
         task.plan = null; task.title = null; task.history = null; task.targetUser = null;
         Object.assign(task.state, { total: 0, cursor: 0, floor: null, succeeded: 0, skipped: 0,
           remaining: null, max: null, postTopicId: null, activityTime: null, loaded: 0, logs: [] });
-        loadSettings(); routeChanged = false; task.status('idle', el('mode').value === 'user' ? '页面已切换，请重新预览。' : '话题已切换，请重新预览。');
+        loadSettings(); routeChanged = false; task.status('idle', '话题已切换，请重新预览。');
       }
       if (task.state.retryAt || routeChanged) render();
     }, 500);

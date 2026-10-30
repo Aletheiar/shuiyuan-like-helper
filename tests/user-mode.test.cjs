@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { Api, LikeTask, normalizeUserConfig } = require('../shuiyuan-like.user.js');
+const { Api, LikeTask, normalizeUserConfig, parseTopicId } = require('../shuiyuan-like.user.js');
 
 function fixture(count = 34, options = {}) {
   const posts = Array.from({ length: count }, (_, i) => ({ id: 900 - i, topic_id: 50 + i,
@@ -42,7 +42,7 @@ function fixture(count = 34, options = {}) {
     }
     throw new Error(`Unexpected endpoint: ${url}`);
   } });
-  const task = new LikeTask({ api, getTopicId: () => null, getPageKey: () => pageKey,
+  const task = new LikeTask({ api, getTopicId: () => parseTopicId(pageKey),
     sleep: async (ms, signal) => {
       waits.push(ms); if (options.wait) await options.wait(ms, signal, task);
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -131,11 +131,12 @@ test('用户模式临时 429 等待后重试同一条发言', async () => {
   assert.ok(f.waits.includes(2000));
 });
 
-test('用户模式切换到另一非话题页面也会停止', async () => {
-  const f = fixture(4, { wait: () => f.navigate('/u/bob/activity') });
+test('用户模式在站内跨话题、用户页和首页切换仍继续处理同一目标', async () => {
+  const pages = ['/u/bob/activity', '/t/other/999', '/latest']; let visit = 0;
+  const f = fixture(4, { wait: () => f.navigate(pages[visit++ % pages.length]) });
   await f.task.preview(config()); await f.task.start();
-  assert.notEqual(f.task.state.status, 'done'); assert.deepEqual(ids(f), [900]);
-  await f.task.start(); assert.deepEqual(ids(f), [900]);
+  assert.equal(f.task.state.status, 'done'); assert.deepEqual(ids(f), [900, 899, 898, 897]);
+  assert.equal(f.task.targetUser.id, 42);
 });
 
 test('动态不可见或翻页定位记录被删除时明确暂停，不误报全部完成', async () => {

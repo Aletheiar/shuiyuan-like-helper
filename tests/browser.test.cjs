@@ -202,3 +202,85 @@ test('手机用户模式：运行中不能切换模式，停止后继续且已�
     assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
   } finally { await f.context.close(); }
 });
+
+for (const mobile of [false, true]) {
+  test(`${mobile ? '手机触摸' : '桌面鼠标'}：折叠按钮可拖动，拖动不展开，单击仍可展开`, async () => {
+    const f = await setup({ mobile });
+    try {
+      await field(f.page, 'fold').click();
+      const before = await field(f.page, 'launcher').boundingBox();
+      const start = { x: before.x + before.width / 2, y: before.y + before.height / 2 };
+      const end = { x: start.x + (mobile ? 100 : -160), y: start.y - 70 };
+      if (mobile) {
+        const cdp = await f.context.newCDPSession(f.page);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...start, id: 1 }] });
+        for (let step = 1; step <= 5; step++) {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ id: 1,
+            x: start.x + (end.x - start.x) * step / 5, y: start.y + (end.y - start.y) * step / 5 }] });
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await cdp.detach();
+      } else {
+        await f.page.mouse.move(start.x, start.y); await f.page.mouse.down();
+        await f.page.mouse.move(end.x, end.y, { steps: 5 }); await f.page.mouse.up();
+      }
+      assert.equal(await field(f.page, 'launcher').isVisible(), true, '拖动松手后应保持折叠');
+      const after = await field(f.page, 'launcher').boundingBox();
+      assert.ok(Math.abs(after.x - before.x) > 50 && Math.abs(after.y - before.y) > 30,
+        JSON.stringify({ before, after }));
+      assert.ok(after.x >= 0 && after.x + after.width <= (mobile ? 390 : 1360));
+      if (mobile) await field(f.page, 'launcher').tap(); else await field(f.page, 'launcher').click();
+      await f.page.locator('#syl-root .panel').waitFor({ state: 'visible', timeout: 1500 });
+      assert.equal(await f.page.locator('#syl-root .panel').isVisible(), true, '拖动后正常点击仍应展开');
+      assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+    } finally { await f.context.close(); }
+  });
+}
+
+test('用户模式：预览后、运行中及暂停后切页都保留目标和进度', async () => {
+  const f = await setup({ quota: 2 });
+  try {
+    await field(f.page, 'mode').selectOption('user'); await field(f.page, 'target').fill('alice');
+    await field(f.page, 'interval').fill('5'); await field(f.page, 'preview').click();
+    await f.page.waitForFunction(() => !document.querySelector('#syl-root').shadowRoot.querySelector('#start').disabled);
+    await f.page.evaluate(() => history.pushState({}, '', '/latest'));
+    await f.page.waitForTimeout(700);
+    assert.equal(await field(f.page, 'start').isEnabled(), true, '切页不应使用户模式的预览失效');
+    await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#counts').textContent.includes('成功 1'));
+    await f.page.evaluate(() => history.pushState({}, '', '/t/other/999'));
+    await f.page.waitForTimeout(700);
+    assert.equal(await field(f.page, 'stop').isEnabled(), true, '用户模式运行中切页不应自动停止');
+    assert.equal(await field(f.page, 'target').inputValue(), 'alice');
+    await field(f.page, 'stop').click();
+    await f.page.waitForFunction(() => !document.querySelector('#syl-root').shadowRoot.querySelector('#preview').disabled);
+    await f.page.evaluate(() => history.pushState({}, '', '/u/bob/activity'));
+    await f.page.waitForTimeout(700);
+    assert.equal(await field(f.page, 'start').isEnabled(), true, '暂停后切页仍可继续原任务');
+    assert.match(await field(f.page, 'counts').textContent(), /成功 1/);
+    await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('额度已用完'));
+    assert.deepEqual(f.writes, [541, 539]);
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
+
+test('手机触摸：拖动展开标题栏后，轻点折叠按钮立即生效', async () => {
+  const f = await setup({ mobile: true });
+  try {
+    const before = await field(f.page, 'drag').boundingBox();
+    const start = { x: before.x + 25, y: before.y + 20 };
+    const cdp = await f.context.newCDPSession(f.page);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...start, id: 1 }] });
+    for (let step = 1; step <= 5; step++) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ id: 1,
+        x: start.x, y: start.y - step * 10 }] });
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); await cdp.detach();
+    const after = await field(f.page, 'drag').boundingBox();
+    assert.ok(before.y - after.y > 30, '展开标题栏应仍可触摸拖动');
+    await field(f.page, 'fold').tap();
+    await field(f.page, 'launcher').waitFor({ state: 'visible', timeout: 1500 });
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
