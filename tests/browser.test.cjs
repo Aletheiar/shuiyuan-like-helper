@@ -1,0 +1,204 @@
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright');
+const script = fs.readFileSync(path.join(__dirname, '..', 'shuiyuan-like.user.js'), 'utf8');
+let browser;
+
+before(async () => {
+  const executablePath = process.env.BROWSER_PATH || [
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  ].find(p => fs.existsSync(p));
+  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
+  fs.mkdirSync(path.join(__dirname, '..', 'test-results'), { recursive: true });
+});
+after(async () => { await browser?.close(); });
+
+async function setup({ mobile = false, quota = 100, rateLimit = false } = {}) {
+  const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1360, height: 960 },
+    isMobile: mobile, hasTouch: mobile, colorScheme: 'light' });
+  const posts = Array.from({ length: 42 }, (_, i) => ({ id: i + 500, topic_id: 123,
+    post_number: i + 1, username: i % 2 ? 'alice' : 'bob', post_type: 1, yours: false,
+    user_id: i % 2 ? 42 : 43, created_at: new Date(Date.UTC(2026, 9, 30) + i * 1000).toISOString(),
+    actions_summary: [{ id: 2, can_act: true }] }));
+  const writes = []; const writers = []; const unexpected = []; const errors = []; let wasLimited = false;
+  // Catch every request: nothing in this suite can reach a real forum or external host.
+  await context.route('**/*', async route => {
+    const request = route.request(); const url = new URL(request.url());
+    const send = (data, status = 200, headers = {}) => route.fulfill({ status,
+      contentType: 'application/json', headers, body: JSON.stringify(data) });
+    if (url.origin !== 'https://shuiyuan.sjtu.edu.cn') { unexpected.push(request.url()); return route.abort(); }
+    if (url.pathname === '/t/test/123') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="csrf-token" content="local-test"></head>
+      <body style="margin:0;font-family:system-ui;background:#f5f6f8;color:#243047"><header style="background:white;padding:18px 35px;border-bottom:1px solid #dbe0e8">水源社区 · 本地模拟页面</header>
+      <main style="max-width:800px;margin:40px auto;padding:0 18px"><h1>当前话题的楼层范围点赞</h1><p>这是浏览器测试夹具，所有请求都被本地拦截。</p>
+      <article id="post_1" style="padding:25px;background:white;border-radius:12px"><strong>@bob · #1</strong><p>用户脚本的面板应能独立显示和操作。</p><input id="forum-input" placeholder="论坛原有输入框"></article></main></body></html>` });
+    if (url.pathname === '/session/current.json') return send({ current_user: { id: 1, username: 'test-account' } });
+    if (url.pathname === '/u/alice.json') return send({ user: { id: 42, username: 'alice' } });
+    if (url.pathname === '/user_actions.json') {
+      assert.equal(url.searchParams.get('username'), 'alice');
+      assert.equal(url.searchParams.get('filter'), '4,5');
+      const all = posts.filter(p => p.user_id === 42).slice().reverse().map(p => ({
+        action_type: p.post_number === 1 ? 4 : 5, post_id: p.id, post_number: p.post_number,
+        topic_id: p.topic_id, user_id: p.user_id, username: p.username, created_at: p.created_at,
+        title: `跨话题 ${p.topic_id}`,
+      }));
+      const offset = +url.searchParams.get('offset'); const limit = +url.searchParams.get('limit');
+      return send({ user_actions: all.slice(offset, offset + limit) });
+    }
+    if (url.pathname === '/t/123.json') return send({ id: 123, title: '当前话题的楼层范围点赞', highest_post_number: 42,
+      post_stream: { stream: posts.map(p => p.id), posts: posts.slice(0, 20) } });
+    if (url.pathname === '/t/123/posts.json') return send({ post_stream: {
+      posts: url.searchParams.getAll('post_ids[]').map(id => posts.find(p => p.id === +id)).filter(Boolean) } });
+    const match = url.pathname.match(/^\/posts\/(\d+)\.json$/);
+    if (match) return send(posts.find(p => p.id === +match[1]));
+    const byNumber = url.pathname.match(/^\/posts\/by_number\/123\/(\d+)\.json$/);
+    if (byNumber) return send(posts.find(p => p.post_number === +byNumber[1]));
+    if (url.pathname === '/post_actions.json' && request.method() === 'POST') {
+      const body = new URLSearchParams(request.postData());
+      assert.equal(body.get('post_action_type_id'), '2');
+      assert.equal(request.headers()['x-csrf-token'], 'local-test');
+      writes.push(+body.get('id'));
+      writers.push(request.frame().page());
+      if (rateLimit && !wasLimited) {
+        wasLimited = true;
+        return send({ errors: ['请求太频繁，请稍后再试。'], error_type: 'rate_limit',
+          extras: { wait_seconds: 1 } }, 429, { 'Retry-After': '1' });
+      }
+      const p = posts.find(p => p.id === +body.get('id'));
+      p.actions_summary = [{ id: 2, acted: true, count: 1 }];
+      return send(p, 200, { 'Discourse-Actions-Remaining': String(Math.max(0, quota - writes.length)),
+        'Discourse-Actions-Max': String(quota) });
+    }
+    unexpected.push(request.url()); return route.abort();
+  });
+  async function newPage() {
+    const page = await context.newPage();
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto('https://shuiyuan.sjtu.edu.cn/t/test/123');
+    await page.addScriptTag({ content: script });
+    return page;
+  }
+  const page = await newPage();
+  return { context, page, posts, writes, writers, unexpected, errors, newPage };
+}
+const field = (page, id) => page.locator(`#syl-root #${id}`);
+async function preview(page, from = '1', to = '6') {
+  await field(page, 'from').fill(from); await field(page, 'to').fill(to);
+  await field(page, 'interval').fill('1'); await field(page, 'preview').click();
+  await page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('预览完成'));
+}
+
+test('桌面浏览器：预览后连续点赞，服务器额度归零即停，重复注入不重建 UI', async () => {
+  const f = await setup({ quota: 2 });
+  try {
+    assert.equal(f.writes.length, 0);
+    await f.page.addScriptTag({ content: script });
+    assert.equal(await f.page.locator('#syl-root').count(), 1);
+    await preview(f.page, '2', '9'); assert.equal(f.writes.length, 0);
+    await f.page.screenshot({ path: 'test-results/desktop-preview.png', fullPage: true });
+    await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('额度已用完'));
+    assert.deepEqual(f.writes, [501, 502]);
+    assert.match(await field(f.page, 'counts').textContent(), /成功 2/);
+    assert.match(await field(f.page, 'quota').textContent(), /剩余 0/);
+    await f.page.screenshot({ path: 'test-results/desktop-quota.png', fullPage: true });
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
+
+test('手机浏览器：面板在视口内、可折叠，切换话题立即停止旧任务', async () => {
+  const f = await setup({ mobile: true });
+  try {
+    const bounds = await f.page.locator('#syl-root .panel').boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390,
+      JSON.stringify({ bounds, viewport: await f.page.evaluate(() => ({ width: innerWidth, height: innerHeight,
+        meta: document.querySelector('meta[name="viewport"]')?.content })) }));
+    assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 844);
+    await field(f.page, 'fold').click(); await field(f.page, 'launcher').click();
+    await preview(f.page); await f.page.screenshot({ path: 'test-results/mobile-preview.png', fullPage: true });
+    await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#counts').textContent.includes('成功 1'));
+    await f.page.evaluate(() => history.pushState({}, '', '/t/other/999'));
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('话题已切换'));
+    await new Promise(r => setTimeout(r, 1200));
+    assert.deepEqual(f.writes, [500]);
+    assert.equal(await field(f.page, 'start').isDisabled(), true);
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
+
+test('浏览器：限流倒计时可以停止，停止后等待结束也不会再发请求', async () => {
+  const f = await setup({ rateLimit: true });
+  try {
+    await preview(f.page); await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('临时限流'));
+    await field(f.page, 'stop').click();
+    await f.page.waitForFunction(() => !document.querySelector('#syl-root').shadowRoot.querySelector('#preview').disabled);
+    await new Promise(r => setTimeout(r, 2200));
+    assert.equal(f.writes.length, 1);
+    assert.match(await field(f.page, 'status').textContent(), /已停止/);
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
+
+test('浏览器：同一站点的另一个标签页不能同时启动点赞任务', async () => {
+  const f = await setup();
+  try {
+    const second = await f.newPage();
+    await preview(f.page); await preview(second);
+    await field(f.page, 'interval').fill('5'); await field(f.page, 'preview').click();
+    await f.page.waitForFunction(() => !document.querySelector('#syl-root').shadowRoot.querySelector('#start').disabled);
+    await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#counts').textContent.includes('成功 1'));
+    await field(second, 'start').click();
+    await second.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('另一个水源标签页'));
+    await field(f.page, 'stop').click();
+    assert.ok(f.writes.length >= 1);
+    assert.ok(f.writers.every(page => page === f.page), '第二个标签页不得发送点赞请求');
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
+
+test('用户模式：从首页启动，按最新到最旧跨话题点赞，额度归零停止', async () => {
+  const f = await setup({ quota: 2 });
+  try {
+    for (let i = 0; i < f.posts.length; i++) f.posts[i].topic_id = 200 + i;
+    await f.page.evaluate(() => history.pushState({}, '', '/latest'));
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#topic').textContent.includes('请先打开'));
+    await field(f.page, 'mode').selectOption('user'); await field(f.page, 'target').fill('@Alice');
+    await field(f.page, 'interval').fill('0.1'); await field(f.page, 'preview').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('预览完成'));
+    assert.equal(f.writes.length, 0);
+    await f.page.screenshot({ path: 'test-results/desktop-user-preview.png', fullPage: true });
+    await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('额度已用完'));
+    assert.deepEqual(f.writes, [541, 539]);
+    assert.equal(await field(f.page, 'from').isVisible(), false);
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
+
+test('手机用户模式：运行中不能切换模式，停止后继续且已赞跳过', async () => {
+  const f = await setup({ mobile: true, quota: 2 });
+  try {
+    await field(f.page, 'mode').selectOption('user'); await field(f.page, 'target').fill('alice');
+    await field(f.page, 'interval').fill('5'); await field(f.page, 'preview').click();
+    await f.page.waitForFunction(() => !document.querySelector('#syl-root').shadowRoot.querySelector('#start').disabled);
+    await f.page.screenshot({ path: 'test-results/mobile-user-preview.png', fullPage: true });
+    await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#counts').textContent.includes('成功 1'));
+    assert.equal(await field(f.page, 'mode').isDisabled(), true);
+    await field(f.page, 'stop').click();
+    await f.page.waitForFunction(() => !document.querySelector('#syl-root').shadowRoot.querySelector('#preview').disabled);
+    assert.match(await field(f.page, 'status').textContent(), /已停止/);
+    await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('额度已用完'));
+    assert.deepEqual(f.writes, [541, 539]);
+    await field(f.page, 'mode').selectOption('topic');
+    assert.equal(await field(f.page, 'from').isVisible(), true);
+    assert.equal(await field(f.page, 'start').isDisabled(), true);
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
