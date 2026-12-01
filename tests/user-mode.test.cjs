@@ -23,6 +23,10 @@ function fixture(count = 34, options = {}) {
     }
     if (url === '/session/current.json') return json({ current_user: { id: 1, username: 'me' } });
     if (url === '/u/alice.json') return json({ user: { id: 42, username: 'Alice' } });
+    if (url.startsWith('/search.json?')) {
+      assert.equal(new URL(url, 'https://local.invalid').searchParams.get('q'), '@alice in:all-posts order:latest');
+      return json({ posts: [], grouped_search_result: { more_full_page_results: null } });
+    }
     if (url.startsWith('/user_actions.json?')) {
       const q = new URL(url, 'https://local.invalid').searchParams;
       assert.equal(q.get('username'), 'Alice'); assert.equal(q.get('filter'), '4,5');
@@ -61,6 +65,65 @@ test('用户模式只接受一个用户名，沿用 0.1～5 秒间隔', () => {
   for (const username of ['', '@@', 'alice,bob', 'alice bob', 'https://example.org/u/alice']) {
     assert.throws(() => normalizeUserConfig({ username }));
   }
+});
+
+test('隐藏资料时按站内搜索分页预览，跨话题去重且发帖人 ID 不符时跳过', async () => {
+  const f = fixture(5, { handle: (url, init, { posts, json }) => {
+    if (url === '/u/alice.json') return json({ user: { id: 42, username: 'Alice', profile_hidden: true } });
+    if (!url.startsWith('/search.json?')) return;
+    const query = new URL(url, 'https://local.invalid').searchParams;
+    assert.equal(query.get('q'), '@alice in:all-posts order:latest');
+    const page = Number(query.get('page'));
+    const results = page === 1 ? [posts[1], posts[0], posts[2]] : [posts[2], posts[3], posts[4]];
+    return json({ posts: results, grouped_search_result: { more_full_page_results: page === 1 } });
+  } });
+  f.posts[2].user_id = 43;
+  f.posts[3].actions_summary = [{ id: 2, acted: true }];
+  await f.task.preview(config());
+  assert.equal(f.task.state.status, 'ready');
+  assert.match(f.task.state.message, /站内搜索/);
+  assert.equal(f.calls.filter(c => c.url.startsWith('/search.json?')).length, 1);
+  assert.equal(f.calls.some(c => c.url.startsWith('/user_actions.json?')), false);
+  assert.deepEqual(ids(f), []);
+  await f.task.start();
+  assert.equal(f.task.state.status, 'done');
+  assert.match(f.task.state.message, /搜索结果/);
+  assert.deepEqual(ids(f), [900, 899, 896]);
+  assert.equal(f.task.state.skipped, 2);
+});
+
+test('动态接口 404 时改走搜索，并在站内搜索第 10 页停止', async () => {
+  const f = fixture(11, { handle: (url, init, { posts, json }) => {
+    if (url.startsWith('/user_actions.json?')) return json({ errors: ['Not found'] }, 404);
+    if (!url.startsWith('/search.json?')) return;
+    const page = Number(new URL(url, 'https://local.invalid').searchParams.get('page'));
+    assert.ok(page <= 10);
+    return json({ posts: [posts[page - 1]], grouped_search_result: { more_full_page_results: true } });
+  } });
+  await f.task.preview(config());
+  assert.equal(f.task.state.status, 'ready');
+  await f.task.start();
+  assert.equal(f.task.state.status, 'done');
+  assert.match(f.task.state.message, /10 页/);
+  assert.deepEqual(ids(f), [900, 899, 898, 897, 896, 895, 894, 893, 892, 891]);
+});
+
+test('搜索结果在翻页前被删除导致位置前移时暂停，避免静默漏帖', async () => {
+  let removed = false;
+  const f = fixture(4, { handle: (url, init, { posts, json }) => {
+    if (url === '/u/alice.json') return json({ user: { id: 42, username: 'Alice', profile_hidden: true } });
+    if (!url.startsWith('/search.json?')) return;
+    const page = Number(new URL(url, 'https://local.invalid').searchParams.get('page'));
+    if (page === 2) removed = true;
+    const list = removed ? posts.slice(1) : posts;
+    return json({ posts: list.slice((page - 1) * 2, page * 2),
+      grouped_search_result: { more_full_page_results: list.length > page * 2 } });
+  } });
+  await f.task.preview(config());
+  await f.task.start();
+  assert.equal(f.task.state.status, 'error');
+  assert.match(f.task.state.message, /分页顺序发生变化/);
+  assert.deepEqual(ids(f), [900, 899]);
 });
 
 test('首页可预览用户首批发言，不写入；跨话题从新到旧分页点赞', async () => {

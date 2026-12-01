@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         水源顺序点赞助手
 // @namespace    shuiyuan-sequential-like
-// @version      1.1.2
+// @version      1.1.3
 // @description  按话题楼层或指定用户最新发言顺序点赞，跳过已赞，限流等待，额度用完停止。
 // @match        https://shuiyuan.sjtu.edu.cn/*
 // @run-at       document-idle
@@ -54,6 +54,7 @@
   }
 
   const HISTORY_PAGE_SIZE = 30;
+  const SEARCH_PAGE_LIMIT = 10;
 
   // Keep only references, never the cooked post bodies from the activity feed.
   function activityItems(data) {
@@ -292,23 +293,80 @@
     }
     async previewUser() {
       const { user } = await this.read(`/u/${encodeURIComponent(this.config.username)}.json`);
-      if (user?.profile_hidden === true) {
-        throw unavailableUserHistory('该用户隐藏了个人资料，发言历史不可读取。');
-      }
       if (!Number.isSafeInteger(user?.id) || user.id < 1 || typeof user.username !== 'string' || !user.username) {
+        if (user?.profile_hidden === true) throw unavailableUserHistory('该用户隐藏了个人资料，无法核对账号 ID。');
         throw new ApiError('未取得目标用户的账号信息，请检查用户名或可见权限。');
       }
       if (user.id === this.userId) throw new ApiError('不能给自己点赞，请指定其他用户。');
       this.targetUser = { id: user.id, username: user.username };
-      const rows = await this.historyPage(0);
-      this.history = { rows, index: 0, anchor: rows.at(-1)?.key, anchorOffset: Math.max(0, rows.length - 1),
-        cutoff: rows[0]?.time ?? null, seen: new Set(), posts: new Set(), done: !rows.length,
-        tiedBoundary: rows.length >= HISTORY_PAGE_SIZE && rows.at(-1).time === rows.at(-2).time };
+      let rows;
+      let search = null;
+      if (user.profile_hidden !== true) {
+        try { rows = await this.historyPage(0); }
+        catch (error) { if (error.code !== 'user_history_unavailable') throw error; }
+      }
+      if (!rows) {
+        this.status('scanning', '个人动态不可读取，正在按作者搜索当前账号可见的帖子。');
+        search = await this.searchPage(1);
+        rows = search.rows;
+        if (!rows.length) throw unavailableUserHistory('个人动态不可读取，站内搜索也未找到该作者的发言。');
+      }
+      this.history = { rows, index: 0, cutoff: rows[0]?.time ?? null, seen: new Set(), posts: new Set(), done: !rows.length };
+      if (search) {
+        this.history.search = { page: 1, more: search.more, signature: search.signature, oldest: rows.at(-1).time };
+      } else {
+        Object.assign(this.history, { anchor: rows.at(-1)?.key, anchorOffset: Math.max(0, rows.length - 1),
+          tiedBoundary: rows.length >= HISTORY_PAGE_SIZE && rows.at(-1).time === rows.at(-2).time });
+      }
       this.title = `@${user.username} · 最新到最旧`;
       this.state.loaded = rows.length; this.state.total = rows.length ? null : 0;
       this.plan = { username: user.username, userId: user.id };
-      this.status('ready', rows.length ? `预览完成：@${user.username}，首批读取 ${rows.length} 条发言。将从最新发言向前点赞，后续历史按需读取。` : `预览完成：@${user.username} 没有当前可读取的发帖或回复。`);
+      if (search) this.status('ready', `预览完成：@${user.username}，站内搜索首批 ${rows.length} 条发言。将按时间倒序处理，范围以搜索结果为准。`);
+      else this.status('ready', rows.length ? `预览完成：@${user.username}，首批读取 ${rows.length} 条发言。将从最新发言向前点赞，后续历史按需读取。` : `预览完成：@${user.username} 没有当前可读取的发帖或回复。`);
       this.log(rows.length ? `最新发言：${new Date(rows[0].time).toLocaleString('zh-CN')} · ${rows[0].title}` : '未发送点赞请求。');
+    }
+    async searchPage(page) {
+      const username = this.config.username;
+      const query = new URLSearchParams({ q: `@${username} in:all-posts order:latest`, page: String(page) });
+      const data = await this.read(`/search.json?${query}`);
+      const group = data.grouped_search_result ?? data;
+      if (group.error || !Array.isArray(data.posts)) throw new ApiError('站内搜索暂不可用或返回的数据格式不符，请稍后重试。');
+      const titles = new Map((Array.isArray(data.topics) ? data.topics : []).map(topic => [topic.id, topic.title]));
+      const rows = data.posts.filter(post => typeof post?.username === 'string' && post.username.toLowerCase() === username).map(post => {
+        const time = Date.parse(post.created_at);
+        const topicId = post.topic_id ?? post.topic?.id;
+        if (![post.id, topicId, post.post_number].every(n => Number.isSafeInteger(n) && n > 0) || !Number.isFinite(time)) {
+          throw new ApiError('站内搜索缺少帖子编号、楼层或发言时间，任务已暂停。');
+        }
+        return { key: String(post.id), postId: post.id, topicId, floor: post.post_number,
+          time, title: post.topic?.title ?? titles.get(topicId) ?? `话题 ${topicId}` };
+      });
+      rows.sort((a, b) => b.time - a.time);
+      const signature = rows.map(row => row.postId).sort((a, b) => a - b).join(',');
+      return { rows, signature, more: group.more_full_page_results === true };
+    }
+    async loadSearchPage() {
+      const h = this.history;
+      const search = h.search;
+      if (!search.more || search.page >= SEARCH_PAGE_LIMIT) { h.done = true; return; }
+      const changed = () => new ApiError('站内搜索结果的分页顺序发生变化，请重新预览。已赞发言会自动跳过。');
+      // Recheck the old page after fetching the next one, before processing it.
+      // Deletions can shift an unread result into the old page despite valid sort order.
+      await this.wait(350, this.controller.signal);
+      const { rows, more, signature } = await this.searchPage(search.page + 1);
+      await this.wait(350, this.controller.signal);
+      const previous = await this.searchPage(search.page);
+      if (previous.signature !== search.signature || previous.more !== search.more) throw changed();
+      const next = rows.filter(row => row.time <= h.cutoff && !h.seen.has(row.key));
+      if (next.some(row => row.time > search.oldest)) throw changed();
+      search.page++;
+      search.more = more;
+      search.signature = signature;
+      if (next.length) search.oldest = next.at(-1).time;
+      h.rows = next;
+      h.index = 0;
+      this.state.loaded += next.length;
+      this.emit();
     }
     async loadHistoryPage() {
       const h = this.history;
@@ -350,7 +408,11 @@
       const h = this.history;
       while (!h.done) {
         this.guard();
-        if (h.index >= h.rows.length) { await this.loadHistoryPage(); continue; }
+        if (h.index >= h.rows.length) {
+          if (h.search) await this.loadSearchPage();
+          else await this.loadHistoryPage();
+          continue;
+        }
         const item = h.rows[h.index];
         if (item.time > h.cutoff || h.seen.has(item.key) || (item.postId && h.posts.has(item.postId))) {
           h.index++; continue;
@@ -373,7 +435,9 @@
         const user = await this.api.currentUser(this.controller.signal);
         this.guard();
         if (user.id !== this.userId) throw new ApiError('登录账号发生了变化，请重新预览后再操作。');
-        const runningMessage = this.mode === 'user' ? '正在从最新发言逐条向前处理。' : '正在按楼层顺序处理。';
+        const search = this.history?.search;
+        const runningMessage = search ? '正在按时间倒序处理站内搜索结果。' :
+          this.mode === 'user' ? '正在从最新发言逐条向前处理。' : '正在按楼层顺序处理。';
         this.status('running', runningMessage);
         let rateRetries = 0;
         for (;;) {
@@ -430,7 +494,10 @@
           }
         }
         if (this.mode === 'user') this.state.total = this.state.cursor;
-        this.status('done', this.mode === 'user' ? '该用户当前可读取的历史发言已处理完毕。' : '指定范围已处理完毕。');
+        if (search) {
+          const reachedLimit = search.page >= SEARCH_PAGE_LIMIT && search.more;
+          this.status('done', reachedLimit ? `已处理站内搜索前 ${SEARCH_PAGE_LIMIT} 页，达到分页上限。` : '本次返回的站内搜索结果已处理完毕。');
+        } else this.status('done', this.mode === 'user' ? '该用户当前可读取的历史发言已处理完毕。' : '指定范围已处理完毕。');
       });
     }
   }
@@ -589,7 +656,7 @@
     el('stop').addEventListener('click', () => task.stop());
     el('fold').addEventListener('click', () => fold(true)); el('launcher').addEventListener('click', () => fold(false));
     el('export').addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify({ version: '1.1.2', mode: task.mode, targetUser: task.targetUser,
+      const blob = new Blob([JSON.stringify({ version: '1.1.3', mode: task.mode, targetUser: task.targetUser,
         topicId: task.topicId, title: task.title,
         config: task.config, state: task.state, time: new Date().toISOString() }, null, 2)], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob); const link = document.createElement('a');

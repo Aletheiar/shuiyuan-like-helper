@@ -16,7 +16,7 @@ before(async () => {
 });
 after(async () => { await browser?.close(); });
 
-async function setup({ mobile = false, quota = 100, rateLimit = false, hiddenProfile = false } = {}) {
+async function setup({ mobile = false, quota = 100, rateLimit = false, hiddenProfile = false, searchPosts = false } = {}) {
   const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1360, height: 960 },
     isMobile: mobile, hasTouch: mobile, colorScheme: 'light' });
   const posts = Array.from({ length: 42 }, (_, i) => ({ id: i + 500, topic_id: 123,
@@ -36,6 +36,12 @@ async function setup({ mobile = false, quota = 100, rateLimit = false, hiddenPro
       <article id="post_1" style="padding:25px;background:white;border-radius:12px"><strong>@bob · #1</strong><p>用户脚本的面板应能独立显示和操作。</p><input id="forum-input" placeholder="论坛原有输入框"></article></main></body></html>` });
     if (url.pathname === '/session/current.json') return send({ current_user: { id: 1, username: 'test-account' } });
     if (url.pathname === '/u/alice.json') return send({ user: { id: 42, username: 'alice', profile_hidden: hiddenProfile } });
+    if (url.pathname === '/search.json') {
+      assert.equal(url.searchParams.get('q'), '@alice in:all-posts order:latest');
+      const page = Number(url.searchParams.get('page'));
+      const matches = searchPosts ? posts.filter(post => post.user_id === 42).reverse() : [];
+      return send({ posts: matches.slice(page - 1, page), grouped_search_result: { more_full_page_results: page < matches.length } });
+    }
     if (url.pathname === '/user_actions.json') {
       assert.equal(hiddenProfile, false, '资料明确隐藏时无需再查询动态');
       assert.equal(url.searchParams.get('username'), 'alice');
@@ -86,14 +92,31 @@ async function setup({ mobile = false, quota = 100, rateLimit = false, hiddenPro
 }
 const field = (page, id) => page.locator(`#syl-root #${id}`);
 
-test('隐藏资料时可切换到当前话题，确认后仅点赞该作者的可见楼层', async () => {
+test('隐藏资料时通过搜索跨话题点赞，到达服务器额度后停止', async () => {
+  const f = await setup({ hiddenProfile: true, searchPosts: true, quota: 2 });
+  try {
+    f.posts.at(-1).topic_id = 124;
+    await field(f.page, 'mode').selectOption('user');
+    await field(f.page, 'target').fill('alice');
+    await field(f.page, 'interval').fill('0.1');
+    await field(f.page, 'preview').click();
+    await field(f.page, 'status').filter({ hasText: /预览完成.*站内搜索/ }).waitFor({ timeout: 5000 });
+    assert.deepEqual(f.writes, []);
+    await field(f.page, 'start').click();
+    await field(f.page, 'status').filter({ hasText: /额度已用完/ }).waitFor({ timeout: 5000 });
+    assert.deepEqual(f.writes, [541, 539]);
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
+
+test('站内搜索无结果时仍可切换到当前话题，确认后仅点赞该作者的可见楼层', async () => {
   const f = await setup({ hiddenProfile: true });
   try {
     await field(f.page, 'mode').selectOption('user');
     await field(f.page, 'target').fill('@Alice');
     await field(f.page, 'preview').click();
     await field(f.page, 'topic-fallback').waitFor({ state: 'visible', timeout: 2000 });
-    assert.match(await field(f.page, 'status').textContent(), /发言历史/);
+    assert.match(await field(f.page, 'status').textContent(), /站内搜索也未找到/);
     assert.equal(await field(f.page, 'start').isEnabled(), false);
     await field(f.page, 'topic-fallback').click();
     assert.equal(await field(f.page, 'mode').inputValue(), 'topic');
