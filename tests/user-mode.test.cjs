@@ -58,7 +58,7 @@ function config() {
 
 test('用户模式只接受一个用户名，沿用 0.1～5 秒间隔', () => {
   assert.deepEqual(config(), { mode: 'user', username: 'alice', interval: 100 });
-  for (const username of ['', 'alice,bob', 'alice bob', 'https://example.org/u/alice']) {
+  for (const username of ['', '@@', 'alice,bob', 'alice bob', 'https://example.org/u/alice']) {
     assert.throws(() => normalizeUserConfig({ username }));
   }
 });
@@ -143,6 +143,8 @@ test('动态不可见或翻页定位记录被删除时明确暂停，不误报�
   const denied = fixture(1, { handle: (url, init, { json }) => url.startsWith('/user_actions.json?')
     ? json({ errors: ['Profile is hidden'] }, 403) : null });
   await denied.task.preview(config()); assert.equal(denied.task.state.status, 'error'); assert.equal(denied.writes().length, 0);
+  assert.equal(denied.task.state.historyUnavailable, true);
+  assert.match(denied.task.state.message, /楼层范围/);
   let removed = false;
   const f = fixture(35, { handle: (url, init, { actions }) => {
     if (url.startsWith('/user_actions.json?') && url.includes('offset=29&') && !removed) {

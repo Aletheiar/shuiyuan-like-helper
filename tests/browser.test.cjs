@@ -16,7 +16,7 @@ before(async () => {
 });
 after(async () => { await browser?.close(); });
 
-async function setup({ mobile = false, quota = 100, rateLimit = false } = {}) {
+async function setup({ mobile = false, quota = 100, rateLimit = false, hiddenProfile = false } = {}) {
   const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1360, height: 960 },
     isMobile: mobile, hasTouch: mobile, colorScheme: 'light' });
   const posts = Array.from({ length: 42 }, (_, i) => ({ id: i + 500, topic_id: 123,
@@ -35,8 +35,9 @@ async function setup({ mobile = false, quota = 100, rateLimit = false } = {}) {
       <main style="max-width:800px;margin:40px auto;padding:0 18px"><h1>当前话题的楼层范围点赞</h1><p>这是浏览器测试夹具，所有请求都被本地拦截。</p>
       <article id="post_1" style="padding:25px;background:white;border-radius:12px"><strong>@bob · #1</strong><p>用户脚本的面板应能独立显示和操作。</p><input id="forum-input" placeholder="论坛原有输入框"></article></main></body></html>` });
     if (url.pathname === '/session/current.json') return send({ current_user: { id: 1, username: 'test-account' } });
-    if (url.pathname === '/u/alice.json') return send({ user: { id: 42, username: 'alice' } });
+    if (url.pathname === '/u/alice.json') return send({ user: { id: 42, username: 'alice', profile_hidden: hiddenProfile } });
     if (url.pathname === '/user_actions.json') {
+      assert.equal(hiddenProfile, false, '资料明确隐藏时无需再查询动态');
       assert.equal(url.searchParams.get('username'), 'alice');
       assert.equal(url.searchParams.get('filter'), '4,5');
       const all = posts.filter(p => p.user_id === 42).slice().reverse().map(p => ({
@@ -84,6 +85,31 @@ async function setup({ mobile = false, quota = 100, rateLimit = false } = {}) {
   return { context, page, posts, writes, writers, unexpected, errors, newPage };
 }
 const field = (page, id) => page.locator(`#syl-root #${id}`);
+
+test('隐藏资料时可切换到当前话题，确认后仅点赞该作者的可见楼层', async () => {
+  const f = await setup({ hiddenProfile: true });
+  try {
+    await field(f.page, 'mode').selectOption('user');
+    await field(f.page, 'target').fill('@Alice');
+    await field(f.page, 'preview').click();
+    await field(f.page, 'topic-fallback').waitFor({ state: 'visible', timeout: 2000 });
+    assert.match(await field(f.page, 'status').textContent(), /发言历史/);
+    assert.equal(await field(f.page, 'start').isEnabled(), false);
+    await field(f.page, 'topic-fallback').click();
+    assert.equal(await field(f.page, 'mode').inputValue(), 'topic');
+    assert.equal(await field(f.page, 'users').inputValue(), 'alice');
+    assert.equal(await field(f.page, 'start').isEnabled(), false);
+    assert.deepEqual(f.writes, []);
+    await field(f.page, 'interval').fill('0.1');
+    await field(f.page, 'from').fill('1');
+    await field(f.page, 'to').fill('4');
+    await field(f.page, 'preview').click();
+    await field(f.page, 'start').click();
+    await f.page.waitForFunction(() => document.querySelector('#syl-root').shadowRoot.querySelector('#status').textContent.includes('已处理完毕'));
+    assert.deepEqual(f.writes, [501, 503]);
+    assert.deepEqual(f.errors, []); assert.deepEqual(f.unexpected, []);
+  } finally { await f.context.close(); }
+});
 async function preview(page, from = '1', to = '6') {
   await field(page, 'from').fill(from); await field(page, 'to').fill(to);
   await field(page, 'interval').fill('1'); await field(page, 'preview').click();

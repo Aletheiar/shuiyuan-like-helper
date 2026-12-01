@@ -1,6 +1,6 @@
 {
   "name": "shuiyuan-sequential-like",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "description": "水源顺序点赞助手的本地验证工具；脚本本身无需 npm。",
   "scripts": {

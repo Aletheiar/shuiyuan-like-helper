@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         水源顺序点赞助手
 // @namespace    shuiyuan-sequential-like
-// @version      1.1.1
+// @version      1.1.2
 // @description  按话题楼层或指定用户最新发言顺序点赞，跳过已赞，限流等待，额度用完停止。
 // @match        https://shuiyuan.sjtu.edu.cn/*
 // @run-at       document-idle
@@ -49,7 +49,7 @@
 
   function normalizeUserConfig(raw) {
     const username = String(raw.username || '').trim().replace(/^@/, '').toLowerCase();
-    if (!username || /[\s,，;；/\\?#]/u.test(username)) throw new Error('请填写一个账号用户名（username），不要填写昵称、链接或多个用户名。');
+    if (!username || /[\s,，;；/\\?#@]/u.test(username)) throw new Error('请填写一个账号用户名（username），不要填写昵称、链接或多个用户名。');
     return { mode: 'user', username, interval: normalizeConfig({ interval: raw.interval }).interval };
   }
 
@@ -82,6 +82,11 @@
 
   class ApiError extends Error {
     constructor(message, details = {}) { super(message); Object.assign(this, details); this.name = 'ApiError'; }
+  }
+
+  function unavailableUserHistory(reason) {
+    return new ApiError(`${reason}打开该用户发言所在的话题后，可用「楼层范围」按作者筛选可见帖子。`,
+      { code: 'user_history_unavailable' });
   }
 
   function classifyError(error) {
@@ -174,7 +179,7 @@
       this.plan = null; this.busy = false; this.controller = null;
       this.state = { status: 'idle', message: '指定楼层，先预览，再开始。', succeeded: 0, skipped: 0,
         cursor: 0, total: 0, remaining: null, max: null, floor: null,
-        retryAt: null, logs: [], loaded: 0, postTopicId: null, activityTime: null };
+        retryAt: null, logs: [], loaded: 0, postTopicId: null, activityTime: null, historyUnavailable: false };
     }
     emit() { this.onChange(this.state); }
     log(message) {
@@ -197,7 +202,9 @@
     }
     async execute(work) {
       if (this.busy) return;
-      this.busy = true; this.controller = new AbortController(); this.stopMessage = null; this.emit();
+      this.busy = true; this.controller = new AbortController(); this.stopMessage = null;
+      this.state.historyUnavailable = false;
+      this.emit();
       try { await work(); }
       catch (error) {
         const kind = classifyError(error);
@@ -208,6 +215,7 @@
           this.status('quota', `服务器提示点赞额度已用完。${error.message}`);
           this.log(error.message);
         } else {
+          this.state.historyUnavailable = error.code === 'user_history_unavailable';
           this.status('error', error.message || String(error));
           this.log(error.message || String(error));
         }
@@ -273,10 +281,20 @@
     async historyPage(offset) {
       const query = new URLSearchParams({ username: this.targetUser.username, filter: '4,5',
         offset: String(offset), limit: String(HISTORY_PAGE_SIZE) });
-      return activityItems(await this.read(`/user_actions.json?${query}`));
+      try {
+        return activityItems(await this.read(`/user_actions.json?${query}`));
+      } catch (error) {
+        if ([403, 404].includes(error.status) && classifyError(error) !== 'auth') {
+          throw unavailableUserHistory(`当前账号无法读取该用户的发言历史（HTTP ${error.status}）。`);
+        }
+        throw error;
+      }
     }
     async previewUser() {
       const { user } = await this.read(`/u/${encodeURIComponent(this.config.username)}.json`);
+      if (user?.profile_hidden === true) {
+        throw unavailableUserHistory('该用户隐藏了个人资料，发言历史不可读取。');
+      }
       if (!Number.isSafeInteger(user?.id) || user.id < 1 || typeof user.username !== 'string' || !user.username) {
         throw new ApiError('未取得目标用户的账号信息，请检查用户名或可见权限。');
       }
@@ -435,6 +453,7 @@
         input,select{width:100%;padding:8px 9px;border:1px solid #bcc8d9;border-radius:7px;background:#fff;color:#172033;min-width:0}
         input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid #315ce7;outline-offset:2px}
         .actions{display:flex;gap:7px;margin:14px 0 10px}.actions button{flex:1;padding:9px 5px}
+        #topic-fallback{margin-top:8px;width:100%}
         #start{background:#315ce7;color:white;border-color:#315ce7}#stop{color:#b42318;border-color:#e6aaa4}
         .status{padding:10px;border-radius:8px;background:#f0f5fa;line-height:1.6;overflow-wrap:anywhere;white-space:pre-wrap}
         .status.error{background:#fff1ef;color:#9c251b}.status.quota,.status.done{background:#edf8ee;color:#24632d}
@@ -461,6 +480,7 @@
           <p class="muted" id="hint">按网站实际楼层编号处理，主楼为 1。无需滚动加载；预览以当时已有楼层为准。</p>
           <div class="actions"><button id="preview" type="button">预览范围</button><button id="start" type="button" disabled>开始点赞</button><button id="stop" type="button" disabled>停止</button></div>
           <div id="status" class="status" role="status" aria-live="polite">指定楼层，先预览，再开始。</div>
+          <button id="topic-fallback" type="button" hidden>按当前话题筛选该用户</button>
           <progress id="progress" value="0" max="1" aria-label="任务进度"></progress>
           <div class="stats"><span id="counts">成功 0 · 跳过 0</span><span id="quota">剩余额度未知</span></div>
           <details><summary>最近记录</summary><pre id="logs"></pre></details>
@@ -510,6 +530,7 @@
       const contextInvalid = userMode ? task.mode !== 'user' || s.status === 'done' || s.total === 0 :
         task.mode === 'user' || s.cursor >= s.total || task.topicId !== observedTopic;
       el('start').disabled = busy || !task.plan || contextInvalid;
+      el('topic-fallback').hidden = busy || !userMode || !s.historyUnavailable || !topicId();
       el('start').textContent = ['paused', 'error', 'quota'].includes(s.status) ? '继续点赞' : '开始点赞';
       el('stop').disabled = !task.busy || s.status === 'stopping';
       inputs.forEach(input => { input.disabled = busy; });
@@ -533,10 +554,21 @@
       if (task.busy) return;
       task.plan = null; task.history = null; task.title = null; task.targetUser = null;
       Object.assign(task.state, { cursor: 0, total: 0, succeeded: 0, skipped: 0, floor: null,
-        remaining: null, max: null, postTopicId: null, activityTime: null, loaded: 0, logs: [] });
+        remaining: null, max: null, postTopicId: null, activityTime: null, loaded: 0, logs: [], historyUnavailable: false });
       task.status('idle', '筛选条件已修改，请重新预览。'); saveSettings();
     }
     inputs.forEach(input => input.addEventListener('input', () => { invalidate(); if (input.id === 'mode') clampPosition(); }));
+    el('topic-fallback').addEventListener('click', () => {
+      const currentTopic = topicId();
+      if (task.busy || lockPending || !task.state.historyUnavailable || !currentTopic) return;
+      observedTopic = currentTopic;
+      loadTopicSettings();
+      el('mode').value = 'topic';
+      el('users').value = task.config.username;
+      invalidate();
+      task.status('idle', '已填入目标用户名。确认楼层范围后，点击「预览范围」。');
+      clampPosition();
+    });
     el('preview').addEventListener('click', async () => {
       try { const raw = rawConfig(); const config = raw.mode === 'user' ? normalizeUserConfig(raw) : normalizeConfig(raw); saveSettings(); await task.preview(config); }
       catch (error) { showError(error); }
@@ -557,7 +589,7 @@
     el('stop').addEventListener('click', () => task.stop());
     el('fold').addEventListener('click', () => fold(true)); el('launcher').addEventListener('click', () => fold(false));
     el('export').addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify({ version: '1.1.1', mode: task.mode, targetUser: task.targetUser,
+      const blob = new Blob([JSON.stringify({ version: '1.1.2', mode: task.mode, targetUser: task.targetUser,
         topicId: task.topicId, title: task.title,
         config: task.config, state: task.state, time: new Date().toISOString() }, null, 2)], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob); const link = document.createElement('a');
